@@ -255,6 +255,36 @@ function normalizeCountry(country) {
   return [countryInput.toUpperCase()];
 }
 
+// Helper function to search categories by name and return category IDs
+async function searchCategoriesByName(categoryName) {
+  try {
+    // Build search criteria to find categories by name using LIKE condition
+    const searchCriteria = `searchCriteria[filter_groups][0][filters][0][field]=name&` +
+                          `searchCriteria[filter_groups][0][filters][0][value]=%25${encodeURIComponent(categoryName)}%25&` +
+                          `searchCriteria[filter_groups][0][filters][0][condition_type]=like&` +
+                          `searchCriteria[pageSize]=100`;
+    
+    // Fetch all matching categories using the helper function
+    const allCategories = await fetchAllPages('/categories/list', searchCriteria);
+    
+    // Extract category IDs from the results
+    const categoryIds = [];
+    if (allCategories && Array.isArray(allCategories)) {
+      allCategories.forEach(category => {
+        if (category.id) {
+          categoryIds.push(category.id);
+        }
+      });
+    }
+    
+    return categoryIds;
+  } catch (error) {
+    console.error('Error searching categories by name:', error.message);
+    // Return empty array on error so the calling code can handle it gracefully
+    return [];
+  }
+}
+
 // Helper function to fetch all pages for a given search criteria
 async function fetchAllPages(endpoint, baseSearchCriteria) {
   const pageSize = 100; // Or make this configurable if needed
@@ -727,11 +757,11 @@ server.tool(
 // Tool: Advanced product search
 server.tool(
   "advanced_product_search",
-  "Search for products with advanced filtering options",
+  "Search for products with advanced filtering options. When filtering by category, use field 'category' and provide category name(s) as an array or comma-separated string. The MCP will automatically convert category names to category IDs internally.",
   {
-    field: z.string().describe("Field to search on (e.g., name, sku, price, status)"),
-    value: z.string().describe("Value to search for"),
-    condition_type: z.string().optional().describe("Condition type (eq, like, gt, lt, etc.). Default: eq"),
+    field: z.string().describe("Field to search on (e.g., name, sku, price, status, category). Use 'category' to filter by category name - it will be automatically converted to 'category_id'."),
+    value: z.union([z.string(), z.array(z.string())]).describe("Value to search for. CRITICAL: When the user mentions multiple categories (e.g., 'tops or bottoms', 'shirts and pants', 'tops, bottoms'), you MUST extract ALL mentioned categories and provide them as an array. Examples: User says 'tops or bottoms' → send ['tops', 'bottoms']. User says 'shirts and pants' → send ['shirts', 'pants']. User says 'tops, bottoms, dresses' → send ['tops', 'bottoms', 'dresses']. For a single category, you can use a string like 'tops'. When multiple categories are mentioned (even with 'or' or 'and'), always use array format with ALL categories: ['category1', 'category2']. Partial matches are supported."),
+    condition_type: z.string().optional().describe("Condition type (eq, like, gt, lt, in, etc.). Default: eq. For category searches, 'in' is automatically used when multiple category IDs are found."),
     page_size: z.number().optional().describe("Number of results per page (default: 10)"),
     current_page: z.number().optional().describe("Page number (default: 1)"),
     sort_field: z.string().optional().describe("Field to sort by (default: entity_id)"),
@@ -739,10 +769,71 @@ server.tool(
   },
   async ({ field, value, condition_type = 'eq', page_size = 10, current_page = 1, sort_field = 'entity_id', sort_direction = 'DESC' }) => {
     try {
+      let actualField = field;
+      let actualValue = value;
+      let actualConditionType = condition_type;
+      
+      // Handle category filtering: convert category names to category IDs
+      if (field === 'category' || field === 'category_id') {
+        // If field is "category", resolve category name(s) to ID(s)
+        if (field === 'category') {
+          // Normalize value to array of category names
+          let categoryNames = [];
+          if (Array.isArray(value)) {
+            categoryNames = value;
+          } else if (typeof value === 'string') {
+            // Handle comma-separated string or single value
+            categoryNames = value.split(',').map(name => name.trim()).filter(name => name.length > 0);
+          }
+          
+          if (categoryNames.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `No category names provided. Please provide at least one category name.`
+                }
+              ],
+              isError: true
+            };
+          }
+          
+          // Search for each category name and collect all matching IDs
+          const allCategoryIds = new Set(); // Use Set to avoid duplicates
+          const categorySearchPromises = categoryNames.map(name => searchCategoriesByName(name));
+          const categoryIdArrays = await Promise.all(categorySearchPromises);
+          
+          // Combine all category IDs
+          categoryIdArrays.forEach(ids => {
+            ids.forEach(id => allCategoryIds.add(id));
+          });
+          
+          const categoryIds = Array.from(allCategoryIds);
+          
+          if (categoryIds.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `No categories found matching the names: ${categoryNames.join(', ')}. Please check the category names and try again.`
+                }
+              ],
+              isError: true
+            };
+          }
+          
+          // Convert to category_id field and use appropriate condition type
+          actualField = 'category_id';
+          actualValue = categoryIds.join(','); // Use comma-separated for "in" condition
+          actualConditionType = categoryIds.length > 1 ? 'in' : 'eq';
+        }
+        // If field is already "category_id", use it as-is (assuming value is already an ID)
+      }
+      
       // Build search criteria
-      const searchCriteria = `searchCriteria[filter_groups][0][filters][0][field]=${encodeURIComponent(field)}&` +
-                            `searchCriteria[filter_groups][0][filters][0][value]=${encodeURIComponent(value)}&` +
-                            `searchCriteria[filter_groups][0][filters][0][condition_type]=${encodeURIComponent(condition_type)}&` +
+      const searchCriteria = `searchCriteria[filter_groups][0][filters][0][field]=${encodeURIComponent(actualField)}&` +
+                            `searchCriteria[filter_groups][0][filters][0][value]=${encodeURIComponent(actualValue)}&` +
+                            `searchCriteria[filter_groups][0][filters][0][condition_type]=${encodeURIComponent(actualConditionType)}&` +
                             `searchCriteria[pageSize]=${page_size}&` +
                             `searchCriteria[currentPage]=${current_page}&` +
                             `searchCriteria[sortOrders][0][field]=${encodeURIComponent(sort_field)}&` +
