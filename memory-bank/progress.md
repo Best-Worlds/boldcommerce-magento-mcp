@@ -5,7 +5,7 @@
 - Authentication with Magento 2 API using API tokens
 - Product-related tools:
   - `get_product_by_sku`: Get detailed information about a product by its SKU
-  - `search_products`: Search for products using Magento search criteria
+  - `search_products_by_name`: Search for products by name only (simple LIKE search on product name)
   - `get_product_categories`: Get categories for a specific product by SKU
   - `get_related_products`: Get products related to a specific product by SKU
   - `get_product_stock`: Get stock information for a product by SKU

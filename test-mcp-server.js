@@ -36,10 +36,10 @@ async function main() {
       console.log(`- ${tool.name}: ${tool.description}`);
     });
     
-    // Test a tool: search for products
+    // Test a tool: search for products by name
     console.log('\nSearching for products with "shirt"...');
     const searchResult = await client.callTool({
-      name: 'search_products',
+      name: 'search_products_by_name',
       arguments: {
         query: 'shirt',
         page_size: 5

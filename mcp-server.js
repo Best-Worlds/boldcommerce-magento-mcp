@@ -5,9 +5,11 @@ const { z } = require('zod');
 const axios = require('axios');
 const dotenv = require('dotenv');
 const { format, parse, parseISO, isValid, addDays, subDays, startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, isAfter, isBefore } = require('date-fns');
-
 // Load environment variables from .env file
 dotenv.config();
+
+// Import orders helper (Node.js module caching ensures singleton behavior)
+const ordersHelper = require('./helpers/OrdersHelper');
 
 // Magento 2 API Configuration
 const MAGENTO_BASE_URL = process.env.MAGENTO_BASE_URL || 'https://your-magento-store.com/rest/V1';
@@ -80,12 +82,20 @@ function parseDateExpression(dateExpression) {
         endDate: endOfDay(now),
         description: 'Year to date'
       };
+    case 'this year':
+    case 'current year':
+      return {
+        startDate: startOfYear(now),
+        endDate: endOfYear(now),
+        description: `This year (${currentYear})`
+      };
     case 'last year':
+    case 'previous year':
       const lastYear = new Date(currentYear - 1, 0, 1);
       return {
         startDate: startOfYear(lastYear),
         endDate: endOfYear(lastYear),
-        description: 'Last year'
+        description: `Last year (${currentYear - 1})`
       };
     default:
       // Try to parse as ISO date or other common formats
@@ -409,6 +419,7 @@ function formatSearchResults(results) {
   };
 }
 
+
 // Tool: Get product by SKU
 server.tool(
   "get_product_by_sku",
@@ -443,12 +454,12 @@ server.tool(
   }
 );
 
-// Tool: Search products
+// Tool: Search products by name (simple search)
 server.tool(
-  "search_products",
-  "Search for products using Magento search criteria",
+  "search_products_by_name",
+  "Search for products by name only. This is a simple search tool that performs a LIKE search on the product name field. For more advanced searches (by SKU, price, status, category, multiple fields, or with sorting), use 'advanced_product_search' instead.",
   {
-    query: z.string().describe("Search query (product name, description, etc.)"),
+    query: z.string().describe("Search query to match against product names (partial matches supported via LIKE search)"),
     page_size: z.number().optional().describe("Number of results per page (default: 10)"),
     current_page: z.number().optional().describe("Page number (default: 1)")
   },
@@ -757,7 +768,7 @@ server.tool(
 // Tool: Advanced product search
 server.tool(
   "advanced_product_search",
-  "Search for products with advanced filtering options. When filtering by category, use field 'category' and provide category name(s) as an array or comma-separated string. The MCP will automatically convert category names to category IDs internally.",
+  "Search for products with advanced filtering options. Use this for searches by SKU, price, status, category, or when you need sorting. For simple name-only searches, consider using 'search_products_by_name' instead. When filtering by category, use field 'category' and provide category name(s) as an array or comma-separated string. The MCP will automatically convert category names to category IDs internally.",
   {
     field: z.string().describe("Field to search on (e.g., name, sku, price, status, category). Use 'category' to filter by category name - it will be automatically converted to 'category_id'."),
     value: z.union([z.string(), z.array(z.string())]).describe("Value to search for. CRITICAL: When the user mentions multiple categories (e.g., 'tops or bottoms', 'shirts and pants', 'tops, bottoms'), you MUST extract ALL mentioned categories and provide them as an array. Examples: User says 'tops or bottoms' → send ['tops', 'bottoms']. User says 'shirts and pants' → send ['shirts', 'pants']. User says 'tops, bottoms, dresses' → send ['tops', 'bottoms', 'dresses']. For a single category, you can use a string like 'tops'. When multiple categories are mentioned (even with 'or' or 'and'), always use array format with ALL categories: ['category1', 'category2']. Partial matches are supported."),
@@ -943,14 +954,23 @@ server.tool(
   "get_revenue",
   "Get the total revenue for a given date range",
   {
-    date_range: z.string().describe("Date range expression (e.g., 'today', 'yesterday', 'last week', 'this month', 'YTD', or a specific date range like '2023-01-01 to 2023-01-31')"),
+    date_range: z.string().describe("Date range expression. PREFER relative expressions: 'this year' (current year), 'last year' (previous year), 'YTD' (year to date), 'this month', 'last month', 'today', 'yesterday', 'last week'. Only use specific date ranges like '2024-01-01 to 2024-12-31' if relative expressions don't work. IMPORTANT: Use 'this year' for current year and 'last year' for previous year - do NOT hardcode years."),
     status: z.string().optional().describe("Filter by order status (e.g., 'processing', 'complete', 'pending')"),
     include_tax: z.boolean().optional().describe("Whether to include tax in the revenue calculation (default: true)")
   },
   async ({ date_range, status, include_tax = true }) => {
     try {
+      // Log the received date_range parameter
+      console.error(`[MCP get_revenue] Received date_range parameter: "${date_range}"`);
+      
       // Parse the date range expression
       const dateRange = parseDateExpression(date_range);
+      
+      console.error(`[MCP get_revenue] Parsed date range:`, {
+        description: dateRange.description,
+        startDate: format(dateRange.startDate, 'yyyy-MM-dd'),
+        endDate: format(dateRange.endDate, 'yyyy-MM-dd')
+      });
       
       // Build the search criteria for the date range
       let searchCriteria = buildDateRangeFilter('created_at', dateRange.startDate, dateRange.endDate);
@@ -1028,48 +1048,170 @@ server.tool(
   }
 );
 
-// Tool: Get order count
+// Tool: Get orders filtered
 server.tool(
-  "get_order_count",
-  "Get the number of orders for a given date range",
+  "get_orders_filtered",
+  "Get all orders filtered by date range, status, and/or SKUs. Returns full order information including order items and total count. If SKUs are provided, first queries order items to find matching orders, then fetches those orders.",
   {
-    date_range: z.string().describe("Date range expression (e.g., 'today', 'yesterday', 'last week', 'this month', 'YTD', or a specific date range like '2023-01-01 to 2023-01-31')"),
-    status: z.string().optional().describe("Filter by order status (e.g., 'processing', 'complete', 'pending')")
+    date_range: z.string().describe("Date range expression. PREFER relative expressions: 'this year' (current year), 'last year' (previous year), 'YTD' (year to date), 'this month', 'last month', 'today', 'yesterday', 'last week'. Only use specific date ranges like '2024-01-01 to 2024-12-31' if relative expressions don't work. IMPORTANT: Use 'this year' for current year and 'last year' for previous year - do NOT hardcode years."),
+    status: z.string().optional().describe("Filter by order status (e.g., 'processing', 'complete', 'pending')"),
+    skus: z.union([z.string(), z.array(z.string())]).optional().describe("SKU or array of SKUs to filter orders. If provided, returns only orders that contain at least one product with these SKUs. Can be a single SKU string, comma-separated string, or array of SKUs.")
   },
-  async ({ date_range, status }) => {
+  async ({ date_range, status, skus }) => {
     try {
       // Parse the date range expression
       const dateRange = parseDateExpression(date_range);
       
-      // Build the search criteria for the date range
+      // Build the search criteria for the date range (applies to orders, not order items)
       let searchCriteria = buildDateRangeFilter('created_at', dateRange.startDate, dateRange.endDate);
       
-      // Add status filter if provided
-      if (status) {
-        searchCriteria += `&searchCriteria[filter_groups][2][filters][0][field]=status&` +
-                          `searchCriteria[filter_groups][2][filters][0][value]=${encodeURIComponent(status)}&` +
-                          `searchCriteria[filter_groups][2][filters][0][condition_type]=eq`;
+      // Track filter group index for adding additional filters
+      let filterGroupIndex = 2; // Date range uses filter groups 0 and 1
+      
+      // If SKUs are provided, we need to:
+      // 1. First get orders within the date range (and status if provided)
+      // 2. Then filter order items by SKU AND by those order IDs
+      // 3. Filter the orders we already have in JavaScript to only include matching order IDs
+      let allOrders = null;
+      if (skus) {
+        // Normalize SKUs to array
+        let skuArray = [];
+        if (Array.isArray(skus)) {
+          skuArray = skus;
+        } else if (typeof skus === 'string') {
+          // Handle comma-separated string or single value
+          skuArray = skus.split(',').map(sku => sku.trim()).filter(sku => sku.length > 0);
+        }
+        
+        if (skuArray.length > 0) {
+          // Step 1: Get orders within the date range (and status if provided)
+          let dateRangeSearchCriteria = buildDateRangeFilter('created_at', dateRange.startDate, dateRange.endDate);
+          
+          // Add status filter if provided
+          if (status) {
+            dateRangeSearchCriteria += `&searchCriteria[filter_groups][2][filters][0][field]=status&` +
+                                      `searchCriteria[filter_groups][2][filters][0][value]=${encodeURIComponent(status)}&` +
+                                      `searchCriteria[filter_groups][2][filters][0][condition_type]=eq`;
+          }
+          
+          // Fetch orders within date range (and status)
+          allOrders = await fetchAllPages('/orders', dateRangeSearchCriteria);
+          
+          if (!allOrders || allOrders.length === 0) {
+            // No orders in the date range, return empty result
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    query: {
+                      date_range: dateRange.description,
+                      status: status || 'All',
+                      skus: skuArray,
+                      period: {
+                        start_date: format(dateRange.startDate, 'yyyy-MM-dd'),
+                        end_date: format(dateRange.endDate, 'yyyy-MM-dd')
+                      }
+                    },
+                    orders: [],
+                    total_count: 0,
+                    message: 'No orders found in the specified date range'
+                  }, null, 2)
+                }
+              ]
+            };
+          }
+          
+          // Extract order IDs from orders in the date range
+          const dateRangeOrderIds = allOrders.map(order => order.entity_id).filter(id => id !== null && id !== undefined);
+          
+          // Step 2: Build search criteria for order items - filter by SKU AND by order_id (from date range)
+          const skuValue = skuArray.join(',');
+          const orderIdValue = dateRangeOrderIds.join(',');
+          
+          // Build search criteria for order items: SKU filter AND order_id filter
+          const orderItemsSearchCriteria = `searchCriteria[filter_groups][0][filters][0][field]=sku&` +
+                                          `searchCriteria[filter_groups][0][filters][0][value]=${encodeURIComponent(skuValue)}&` +
+                                          `searchCriteria[filter_groups][0][filters][0][condition_type]=in&` +
+                                          `searchCriteria[filter_groups][1][filters][0][field]=order_id&` +
+                                          `searchCriteria[filter_groups][1][filters][0][value]=${encodeURIComponent(orderIdValue)}&` +
+                                          `searchCriteria[filter_groups][1][filters][0][condition_type]=in`;
+          
+          // Fetch order items matching the SKUs AND within the date range (via order_id filter)
+          const orderItems = await fetchAllPages('/orders/items', orderItemsSearchCriteria);
+          
+          // Extract unique order IDs from the order items
+          let matchingOrderIds = new Set();
+          if (orderItems && Array.isArray(orderItems) && orderItems.length > 0) {
+            orderItems.forEach(item => {
+              if (item.order_id !== null && item.order_id !== undefined) {
+                matchingOrderIds.add(item.order_id);
+              }
+            });
+          }
+          
+          if (matchingOrderIds.size === 0) {
+            // No orders found with these SKUs in the date range, return empty result
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    query: {
+                      date_range: dateRange.description,
+                      status: status || 'All',
+                      skus: skuArray,
+                      period: {
+                        start_date: format(dateRange.startDate, 'yyyy-MM-dd'),
+                        end_date: format(dateRange.endDate, 'yyyy-MM-dd')
+                      }
+                    },
+                    orders: [],
+                    total_count: 0,
+                    message: 'No orders found containing the specified SKUs in the date range'
+                  }, null, 2)
+                }
+              ]
+            };
+          }
+          
+          // Step 3: Filter the orders we already have to only include those matching the order IDs from order items
+          allOrders = allOrders.filter(order => matchingOrderIds.has(order.entity_id));
+        }
+      } else {
+        // No SKUs provided, just fetch orders with date range and status filters
+        // Add status filter if provided
+        if (status) {
+          searchCriteria += `&searchCriteria[filter_groups][${filterGroupIndex}][filters][0][field]=status&` +
+                            `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][value]=${encodeURIComponent(status)}&` +
+                            `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][condition_type]=eq`;
+        }
+        
+        // Fetch all orders using the helper function
+        allOrders = await fetchAllPages('/orders', searchCriteria);
       }
       
-      // Add pagination to get all results
-      searchCriteria += `&searchCriteria[pageSize]=1&searchCriteria[currentPage]=1`;
+      // Get total count from the length of the orders array
+      const totalCount = allOrders ? allOrders.length : 0;
       
-      // Make the API call to get orders
-      const ordersData = await callMagentoApi(`/orders?${searchCriteria}`);
+      // Filter orders to include only the configured fields
+      const filteredOrders = allOrders 
+        ? allOrders.map(order => ordersHelper.filterOrderFields(order))
+        : [];
       
       // Format the response
       const result = {
         query: {
           date_range: dateRange.description,
           status: status || 'All',
+          skus: skus ? (Array.isArray(skus) ? skus : (typeof skus === 'string' ? skus.split(',').map(s => s.trim()) : [skus])) : 'All products',
           period: {
             start_date: format(dateRange.startDate, 'yyyy-MM-dd'),
             end_date: format(dateRange.endDate, 'yyyy-MM-dd')
           }
         },
-        result: {
-          order_count: ordersData.total_count || 0
-        }
+        orders: filteredOrders,
+        total_count: totalCount
       };
       
       return {
@@ -1085,7 +1227,7 @@ server.tool(
         content: [
           {
             type: "text",
-            text: `Error fetching order count: ${error.message}`
+            text: `Error fetching filtered orders: ${error.message}`
           }
         ],
         isError: true
@@ -1097,25 +1239,60 @@ server.tool(
 // Tool: Get product sales
 server.tool(
   "get_product_sales",
-  "Get statistics about the quantity of products sold in a given date range",
+  "Get statistics about the quantity of products sold in a given date range or by SKUs",
   {
-    date_range: z.string().describe("Date range expression (e.g., 'today', 'yesterday', 'last week', 'this month', 'YTD', or a specific date range like '2023-01-01 to 2023-01-31')"),
+    date_range: z.string().optional().describe("Date range expression. PREFER relative expressions: 'this year' (current year), 'last year' (previous year), 'YTD' (year to date), 'this month', 'last month', 'today', 'yesterday', 'last week'. Only use specific date ranges like '2024-01-01 to 2024-12-31' if relative expressions don't work. IMPORTANT: Use 'this year' for current year and 'last year' for previous year - do NOT hardcode years. Either date_range or skus must be provided."),
+    skus: z.union([z.string(), z.array(z.string())]).optional().describe("SKU or array of SKUs to filter product sales. If provided, returns sales statistics only for these SKUs. Can be a single SKU string, comma-separated string, or array of SKUs. Either date_range or skus must be provided."),
     status: z.string().optional().describe("Filter by order status (e.g., 'processing', 'complete', 'pending')"),
     country: z.string().optional().describe("Filter by country code (e.g., 'US', 'NL', 'GB') or country name (e.g., 'United States', 'The Netherlands', 'United Kingdom')")
   },
-  async ({ date_range, status, country }) => {
+  async ({ date_range, skus, status, country }) => {
     try {
-      // Parse the date range expression
-      const dateRange = parseDateExpression(date_range);
+      // Validate that at least one of date_range or skus is provided
+      if (!date_range && !skus) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ error: "Either date_range or skus parameter must be provided" }, null, 2)
+            }
+          ],
+          isError: true
+        };
+      }
+
+      // Normalize skus to array
+      let skusArray = null;
+      if (skus) {
+        if (typeof skus === 'string') {
+          // Handle comma-separated string or single SKU
+          skusArray = skus.includes(',') ? skus.split(',').map(s => s.trim()) : [skus.trim()];
+        } else if (Array.isArray(skus)) {
+          skusArray = skus;
+        }
+        // Convert to Set for faster lookup
+        skusArray = new Set(skusArray.map(s => s.toUpperCase()));
+      }
+
+      // Build the search criteria
+      let searchCriteria = '';
+      let filterGroupIndex = 0;
       
-      // Build the search criteria for the date range
-      let searchCriteria = buildDateRangeFilter('created_at', dateRange.startDate, dateRange.endDate);
+      // Add date range filter if provided
+      if (date_range) {
+        const dateRange = parseDateExpression(date_range);
+        searchCriteria = buildDateRangeFilter('created_at', dateRange.startDate, dateRange.endDate);
+        filterGroupIndex = 2; // Date range uses filter groups 0 and 1
+      }
       
       // Add status filter if provided
       if (status) {
-        searchCriteria += `&searchCriteria[filter_groups][2][filters][0][field]=status&` +
-                          `searchCriteria[filter_groups][2][filters][0][value]=${encodeURIComponent(status)}&` +
-                          `searchCriteria[filter_groups][2][filters][0][condition_type]=eq`;
+        if (searchCriteria) {
+          searchCriteria += '&';
+        }
+        searchCriteria += `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][field]=status&` +
+                          `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][value]=${encodeURIComponent(status)}&` +
+                          `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][condition_type]=eq`;
       }
       
       // Fetch all orders using the helper function
@@ -1141,42 +1318,62 @@ server.tool(
       }
       
       // Calculate statistics
-      let totalOrders = filteredOrders.length;
+      let totalOrders = 0;
       let totalOrderItems = 0;
       let totalProductQuantity = 0;
       let totalRevenue = 0;
       let productCounts = {};
+      const processedOrderIds = new Set(); // Track which orders contributed to stats
       
       // Process each order
       filteredOrders.forEach(order => {
-        // Add to total revenue
-        totalRevenue += parseFloat(order.grand_total || 0);
+        let orderHasRelevantItems = false;
+        let orderRevenue = 0;
+        let orderItemCount = 0;
         
         // Process order items
         if (order.items && Array.isArray(order.items)) {
-          // Count total order items (order lines)
-          totalOrderItems += order.items.length;
-          
           // Process each item
           order.items.forEach(item => {
-            // Add to total product quantity
+            const itemSku = item.sku;
+            
+            // If SKUs filter is provided, only process matching items
+            if (skusArray && !skusArray.has(itemSku?.toUpperCase())) {
+              return; // Skip this item
+            }
+            
+            // This item is relevant
+            orderHasRelevantItems = true;
             const quantity = parseFloat(item.qty_ordered || 0);
+            const itemRevenue = parseFloat(item.row_total || 0);
+            
             totalProductQuantity += quantity;
+            orderItemCount++;
+            orderRevenue += itemRevenue;
             
             // Track product counts by SKU
-            const sku = item.sku;
-            if (sku) {
-              if (!productCounts[sku]) {
-                productCounts[sku] = {
+            if (itemSku) {
+              if (!productCounts[itemSku]) {
+                productCounts[itemSku] = {
                   name: item.name,
                   quantity: 0,
                   revenue: 0
                 };
               }
-              productCounts[sku].quantity += quantity;
-              productCounts[sku].revenue += parseFloat(item.row_total || 0);
+              productCounts[itemSku].quantity += quantity;
+              productCounts[itemSku].revenue += itemRevenue;
             }
           });
+        }
+        
+        // If this order has relevant items, count it
+        if (orderHasRelevantItems) {
+          if (!processedOrderIds.has(order.entity_id)) {
+            totalOrders++;
+            processedOrderIds.add(order.entity_id);
+          }
+          totalOrderItems += orderItemCount;
+          totalRevenue += orderRevenue;
         }
       });
       
@@ -1188,19 +1385,23 @@ server.tool(
           quantity: data.quantity,
           revenue: data.revenue
         }))
-        .sort((a, b) => b.quantity - a.quantity)
-        .slice(0, 10); // Top 10 products
+        .sort((a, b) => b.quantity - a.quantity);
+      
+      // If SKUs filter is provided, return all matching products (not just top 10)
+      // Otherwise, return top 10
+      const productsToReturn = skusArray ? topProducts : topProducts.slice(0, 10);
       
       // Format the response
       const result = {
         query: {
-          date_range: dateRange.description,
+          date_range: date_range ? parseDateExpression(date_range).description : 'All time',
+          skus: skus ? (Array.isArray(skus) ? skus : [skus]) : 'All products',
           status: status || 'All',
           country: country || 'All',
-          period: {
-            start_date: format(dateRange.startDate, 'yyyy-MM-dd'),
-            end_date: format(dateRange.endDate, 'yyyy-MM-dd')
-          }
+          period: date_range ? {
+            start_date: format(parseDateExpression(date_range).startDate, 'yyyy-MM-dd'),
+            end_date: format(parseDateExpression(date_range).endDate, 'yyyy-MM-dd')
+          } : null
         },
         result: {
           total_orders: totalOrders,
@@ -1209,7 +1410,7 @@ server.tool(
           average_products_per_order: totalOrders > 0 ? parseFloat((totalProductQuantity / totalOrders).toFixed(2)) : 0,
           total_revenue: parseFloat(totalRevenue.toFixed(2)),
           average_revenue_per_product: totalProductQuantity > 0 ? parseFloat((totalRevenue / totalProductQuantity).toFixed(2)) : 0,
-          top_products: topProducts
+          top_products: productsToReturn
         }
       };
       
@@ -1235,12 +1436,115 @@ server.tool(
   }
 );
 
+// Tool: Get products by filters (created at, updated_at, status, etc.) 
+server.tool(
+  "get_products_filtered",
+  "Get product filtered by creation date, status, updated at, attributes, etc. Can filter by date range (for products created/updated in that period) or by SKUs (to get specific products).",
+  {
+    date_range: z.string().optional().describe("Date range expression for filtering products by creation date. PREFER relative expressions: 'this year' (current year), 'last year' (previous year), 'YTD' (year to date), 'this month', 'last month', 'today', 'yesterday', 'last week'. Only use specific date ranges like '2024-01-01 to 2024-12-31' if relative expressions don't work. IMPORTANT: Use 'this year' for current year and 'last year' for previous year - do NOT hardcode years."),
+    skus: z.union([z.string(), z.array(z.string())]).optional().describe("SKU or array of SKUs to filter products. If provided, returns only products matching these SKUs. Can be a single SKU string, comma-separated string, or array of SKUs."),
+    page_size: z.number().optional().describe("Number of results per page (default: 10)"),
+    current_page: z.number().optional().describe("Page number (default: 1)"),
+    sort_field: z.string().optional().describe("Field to sort by (default: entity_id)"),
+    sort_direction: z.string().optional().describe("Sort direction (ASC or DESC, default: DESC)")
+  },
+  async ({ date_range, skus, page_size = 10, current_page = 1, sort_field = 'entity_id', sort_direction = 'DESC' }) => {
+    try {
+      // If no filters, return error (at least one filter is required)
+      if (!date_range && !skus) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error: At least one filter (date_range or skus) must be provided.`
+            }
+          ],
+          isError: true
+        };
+      }
+      
+      let filterGroups = [];
+      let filterGroupIndex = 0;
+      
+      // Handle SKU filtering
+      if (skus) {
+        // Normalize SKUs to array
+        let skuArray = [];
+        if (Array.isArray(skus)) {
+          skuArray = skus;
+        } else if (typeof skus === 'string') {
+          // Handle comma-separated string or single value
+          skuArray = skus.split(',').map(sku => sku.trim()).filter(sku => sku.length > 0);
+        }
+        
+        if (skuArray.length > 0) {
+          // Join SKUs with comma for "in" condition
+          const skuValue = skuArray.join(',');
+          filterGroups.push(`searchCriteria[filter_groups][${filterGroupIndex}][filters][0][field]=sku&` +
+                           `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][value]=${encodeURIComponent(skuValue)}&` +
+                           `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][condition_type]=in`);
+          filterGroupIndex++;
+        }
+      }
+      
+      // Handle date range filtering (for created_at)
+      if (date_range) {
+        const dateRange = parseDateExpression(date_range);
+        const formattedStartDate = formatDateForMagento(dateRange.startDate);
+        const formattedEndDate = formatDateForMagento(dateRange.endDate);
+        
+        // Add start date filter (gteq)
+        filterGroups.push(`searchCriteria[filter_groups][${filterGroupIndex}][filters][0][field]=created_at&` +
+                         `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][value]=${encodeURIComponent(formattedStartDate)}&` +
+                         `searchCriteria[filter_groups][${filterGroupIndex}][filters][0][condition_type]=gteq`);
+        
+        // Add end date filter (lteq) in the same filter group
+        filterGroups.push(`searchCriteria[filter_groups][${filterGroupIndex}][filters][1][field]=created_at&` +
+                         `searchCriteria[filter_groups][${filterGroupIndex}][filters][1][value]=${encodeURIComponent(formattedEndDate)}&` +
+                         `searchCriteria[filter_groups][${filterGroupIndex}][filters][1][condition_type]=lteq`);
+        filterGroupIndex++;
+      }
+      
+      // Build complete search criteria
+      let searchCriteria = filterGroups.join('&');
+      
+      // Add pagination and sorting
+      searchCriteria += `&searchCriteria[pageSize]=${page_size}&` +
+                       `searchCriteria[currentPage]=${current_page}&` +
+                       `searchCriteria[sortOrders][0][field]=${encodeURIComponent(sort_field)}&` +
+                       `searchCriteria[sortOrders][0][direction]=${encodeURIComponent(sort_direction)}`;
+      
+      const productData = await callMagentoApi(`/products?${searchCriteria}`);
+      const formattedResults = formatSearchResults(productData);
+      
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(formattedResults, null, 2)
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error fetching filtered products: ${error.message}`
+          }
+        ],
+        isError: true
+      };
+    }
+  }
+);
+
 // Tool: Get revenue by country
 server.tool(
   "get_revenue_by_country",
   "Get revenue filtered by country for a given date range",
   {
-    date_range: z.string().describe("Date range expression (e.g., 'today', 'yesterday', 'last week', 'this month', 'YTD', or a specific date range like '2023-01-01 to 2023-01-31')"),
+    date_range: z.string().describe("Date range expression. PREFER relative expressions: 'this year' (current year), 'last year' (previous year), 'YTD' (year to date), 'this month', 'last month', 'today', 'yesterday', 'last week'. Only use specific date ranges like '2024-01-01 to 2024-12-31' if relative expressions don't work. IMPORTANT: Use 'this year' for current year and 'last year' for previous year - do NOT hardcode years."),
     country: z.string().describe("Country code (e.g., 'US', 'NL', 'GB') or country name (e.g., 'United States', 'The Netherlands', 'United Kingdom')"),
     status: z.string().optional().describe("Filter by order status (e.g., 'processing', 'complete', 'pending')"),
     include_tax: z.boolean().optional().describe("Whether to include tax in the revenue calculation (default: true)")
